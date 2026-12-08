@@ -26,6 +26,7 @@
 | [README_CN.md](../README_CN.md)、[README.md](../README.md) | 官方项目能力、客户端接入和部署概览；能力需对照 `backend/internal/server/routes/`，不能把 README 赞助商广告当作项目功能。 |
 | [DEVELOPMENT_RULES.md](DEVELOPMENT_RULES.md) | 强制开发规范、分层、不变量、验证门禁、索引维护与评审阻断项。 |
 | [受限管理员密钥](admin-api-keys.md)、[GPT-5.5 订阅退役](OPENAI_GPT55_RETIREMENT.md) | v0.2.19 管理密钥权限/资源边界及订阅模型退役后的路由兼容说明。 |
+| [v0.2.26 官方稳定版同步](UPSTREAM_SYNC_20261208.md) | 固定标签提交、Fork 兼容边界、部署配置、验证和回滚记录。 |
 | [2026-11-01 官方 main 同步记录](UPSTREAM_SYNC_20261101.md) | v0.2.19 后 16 个官方提交的固定基线、MCP OAuth、非流式修复、迁移/配置、冲突与实际验证。 |
 | [v0.2.19 本地同步记录](UPSTREAM_SYNC_20261031.md) | 固定官方发布 commit 的合并范围、冲突决策、迁移/配置变化和实际验证结果。 |
 | [定制开发与上游同步手册](SUB2API_CUSTOMIZATION_AND_UPSTREAM_SYNC_GUIDE.md) | 本 Fork 的开发、上游合并和发布流程；当前分支/远端以 Git 实际状态为准。 |
@@ -61,7 +62,7 @@
 
 Sub2API 将平台生成的 API Key 请求分发到上游账户，负责鉴权、分组准入、调度、协议转换、并发、计量与计费，同时提供用户控制台、管理控制台和后台任务。
 
-- 后端：单个 Go 模块，`backend/go.mod` 当前声明 Go **1.27.3**，Gin HTTP、Wire 装配、Ent 与原生 SQL；业务数据库为 PostgreSQL，Redis 承担缓存、计数、锁和任务队列等职责。
+- 后端使用单个 Go 模块，`backend/go.mod` 当前声明 Go **1.27.4**。HTTP 由 Gin 提供，依赖通过 Wire 装配，持久化使用 Ent、原生 SQL 和 PostgreSQL。Redis 承担缓存、计数、锁和任务队列。
 - 前端：`frontend/package.json` 中的 Vue 3、TypeScript、Vue Router、Pinia、Vite、Tailwind CSS 3、vue-i18n；包管理器 pnpm。CI 当前使用 Node 24、pnpm 9。
 - 发布：Go 服务可通过 `embed` build tag 嵌入前端；普通后端构建与嵌入构建是不同产物。多实例正确性依赖共享数据库/Redis以及一致的必要密钥，不能仅靠进程内缓存。
 
@@ -131,6 +132,8 @@ flowchart LR
 | 公开设置 | `GetPublicSettingsForInjection`、`backend/internal/web/embed_on.go`、`frontend/src/stores/app.ts` | 只暴露公开字段。前端启动前注入；保存设置时由 `server/router.go` 回调清除 HTML 缓存并更新 CSP 来源。 |
 
 `run_mode=simple` 与“后台模式”是不同机制。前者改变计费/配额行为，并有可选的 Key 时间窗口计量；后者通过 `middleware/backend_mode_guard.go` 和前端路由控制用户界面/API 的可用性。不能把 simple 理解为取消认证。
+
+`gateway.antigravity_gemini_omit_include_thoughts` 默认关闭。开启后，Antigravity Gemini 兼容流由上游决定是否返回思考摘要。`OPENCODE_USER_AGENT_VERSION` 可在启动时覆盖 OpenCode 出站 User-Agent 版本，空值或格式无效时回退内置版本。
 
 ### 3.3 路由与认证速查
 
@@ -241,6 +244,8 @@ OpenAI 契约修订的当前边界（2026-10-02 复核）：
 - 最新模型校验可能在本地产生 400：GPT-6.1 Sol 禁用推理/Chat-only 工具请求、Claude 5.5 强制工具选择等；不能将所有 tools 400 归为上游 schema 错误。以实际映射模型及出站分支复现。
 - `gateway_usage_billing.go::detachUpstreamContext` 使用 `context.WithoutCancel`；间隔超时不能限制持续心跳。本次文本控制器从命中或断连开始独立绝对收尾期限，超时取消并关闭 body；timer 不持有 Gin、不写客户端。保留真实 usage，缺失不补造；文本模式禁用失败/静默拒绝重放，不宣称所有流都有绝对期限。预留和计费仍沿既有 handler/worker 交接，真实上游费用验收尚未完成。
 
+Chat 转 Responses 时，长度截断以 `response.incomplete` 结束。协议转换器接受对象形式的工具参数，保留缺少 index 的并行工具调用。Anthropic 原生流将 `message_start` 已报告的输出 token 纳入用量，转换后的 `reasoning_tokens` 是输出用量的明细。
+
 ## 5. 持久化、缓存与计费
 
 ### 5.1 数据模型导航
@@ -270,6 +275,8 @@ OpenAI 契约修订的当前边界（2026-10-02 复核）：
 缓存验证还应独立核对上游 usage、客户端回程和账务桶。`pkg/apicompat/responses_to_chatcompletions.go::promptDetailsFromResponses` 已通过 presence 标记保留上游显式零；下游字段缺失仍表示上游未报告，不能填充为 0。`service/openai_gateway_chat_completions_anthropic_native.go` 当前按收到的 usage 存在性转发并归一化，不再仅依赖客户端 include_usage；presence 修复不证明用户反馈的低缓存命中率已经解决。复测口径见兼容性方案 §3 和 [cached_tokens 缺失修复方案](SUB2API_CACHED_TOKENS_PRESENCE_REMEDIATION.md)。
 
 v0.2.19 为 OpenAI/Composite 分组增加 `image_count_billing`（默认关闭），专用图片端点开启后按实际上游返回张数计费。Gemini 显式缓存资源由 `gemini_cached_content_repo.go` 和 `gemini_cached_content.go` 维护，绑定原用户、Key、分组与账号；创建/延长按存储时间计费，mutation lease 保护并发变更。
+
+渠道的 `expose_response_model` 开关默认关闭，开启后用户用量 API 可显示最终响应模型。展示字段由 `handler/usage_handler.go` 根据渠道配置决定，计费沿用原有模型归属。
 
 ### 5.3 缓存与数据库演进
 
@@ -302,6 +309,7 @@ Grok 视频/语音另在 `openai_gateway_grok*.go` 相关链路，不能套用 S
 - **请求审核**：`internal/securityaudit/coordinator.go::Check` 协调 legacy moderation 与 Prompt Audit；模式为 off/async/blocking。异步队列使用请求副本，阻断模式有独立故障策略。配置、scanner、payload 存储、worker、事件存储均在同包；UI 为 `frontend/src/features/prompt-audit/`。接入新协议必须查 `server/routes/prompt_audit_route_coverage_test.go` 及对应 handler 的调用。
 - **Ops 与入口拒绝**：`handler/ops_error_logger.go`、`service/ops*.go`、`middleware/ingress_reject.go` / `ops_ingress_reject.go` 相关服务；管理页面 `frontend/src/views/admin/ops/`。排查时区分入口拒绝、本地业务限制和上游错误，不记录凭据或完整敏感正文。
 - **渠道监控**：`service/channel_monitor_v2.go`、`channel_monitor_v2_aggregator.go` 和相应 repository；用户页 `ChannelStatusView.vue` 选择 V1/V2，公共 V2 组件在 `features/channel-monitor-v2/`。当前默认/历史回填边界查领域文档与实现，不能擅自全量高频重算。
+- **风控与账号统计**：OpenAI 图片上游安全拒绝可进入风控记录，仅用于留证。内容审核异步队列在有任务时分配。启用运维监控时，账号今日统计和用量趋势包含按账号归属的上游错误次数。
 - **管理审计与合规**：`service/audit_log*.go`、`middleware/audit_log.go`、`admin_compliance.go`，前端 `stores/adminCompliance.ts`；法律 Markdown 是实际产品输入，必须同步双语、版本与确认测试。
 
 ### 6.4 插件不是通用业务适配器
@@ -1008,7 +1016,7 @@ make check-architecture-index
 +### 2026-12-08 · UPSTREAM-SYNC-V0.2.26 · 同步官方稳定标签并保留 Fork 定制
 
 - 来源与行为：从本地定制基线合并官方 `v0.2.26`（`9494105c7e350937a61bd78b3f913a5a10867f58`）。协议转换、图片安全、账户监控、前端管理和依赖更新按官方实现接入；OpenAI Chat 契约、API Key 模型测试、管理工具、部署脚本与架构门禁保持。
-- 冲突与持久化：唯一冲突为版本文件，定制版本为 `0.2.26-custom.1`。官方标签未新增迁移，历史迁移 `250`、`251`、`252` 内容保持一致；新增配置默认值和兼容边界记录在 `docs/UPSTREAM_SYNC_20261208.md`。
+- 冲突与持久化：唯一冲突为版本文件，定制版本为 `0.2.26-custom.1`。升级前后迁移目录逐字节一致。新增配置的默认值和兼容边界见 `docs/UPSTREAM_SYNC_20261208.md`。
 - 逐文件代码路径：
   - `backend/cmd/server/VERSION`
   - `backend/cmd/server/wire_gen.go`
@@ -1285,6 +1293,13 @@ make check-architecture-index
   - `frontend/src/views/auth/MCPOAuthAuthorizeView.vue`
   - `frontend/src/views/auth/__tests__/MCPOAuthAuthorizeView.spec.ts`
 - 关联章节：§2、§3、§4、§5、§7、§9、§10，以及同步记录 `docs/UPSTREAM_SYNC_20261208.md`。
-- 验证：合并后执行后端 unit/普通测试与构建、前端锁定安装/检查/全量测试/构建、embed、迁移和架构索引门禁；未执行或受环境限制的项目按实际结果记录，不宣称生产发布。
+- 验证：后端单元测试、普通测试和 lint，前端锁定安装、全量 3,350 项测试，普通与嵌入构建，以及架构索引门禁均通过。隔离库空库初始化、旧库升级、重复启动和旧版回切通过。Docker 集成验证受本机环境限制，详见同步记录。
+
+### 2026-12-08 · UPSTREAM-SYNC-V0.2.26-DEPLOY · 接入新增环境变量
+
+- `deploy/.env.example`、`deploy/config.example.yaml` 补充 Antigravity 思考摘要和 OpenCode User-Agent 配置说明。
+- `deploy/docker-compose.dev.yml`、`deploy/docker-compose.local.yml`、`deploy/docker-compose.standalone.yml`、`deploy/docker-compose.yml` 将变量传入应用容器并沿用后端默认值。
+- `deploy/tests/docker-compose-gateway-env-test.sh` 检查两项变量在四套 Compose 中的映射和默认值。
+- 验证：Compose 网关环境、安全和运行资源检查通过。
 
 <!-- architecture-change-index:end -->

@@ -533,6 +533,7 @@ gateway:
   # 让上游决定是否返回思考摘要。长时间没有数据的思考阶段可能触发流超时。
   # Env: GATEWAY_ANTIGRAVITY_GEMINI_OMIT_INCLUDE_THOUGHTS
   antigravity_gemini_omit_include_thoughts: false
+  # OpenCode 上游 User-Agent 版本通过 OPENCODE_USER_AGENT_VERSION 环境变量覆盖。
   # Stream data interval timeout (seconds), 0=disable
   # 流数据间隔超时（秒），0=禁用
   stream_data_interval_timeout: 180
