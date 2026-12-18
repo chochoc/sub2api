@@ -32,6 +32,7 @@
 | [定制开发与上游同步手册](SUB2API_CUSTOMIZATION_AND_UPSTREAM_SYNC_GUIDE.md) | 本 Fork 的开发、上游合并和发布流程；当前分支/远端以 Git 实际状态为准。 |
 | [DEV_GUIDE.md](../DEV_GUIDE.md) | 开发环境、工具链和常见问题；包含历史 Windows 环境示例，非统一部署配置，差异见 §10。 |
 | [数据库迁移说明](../backend/migrations/README.md) | SQL 文件命名和校验和；实际执行器是 `backend/internal/repository/migrations_runner.go`，旧命令差异见 §10。 |
+| [Key 用量历史调查（2026-12-18）](SUB2API_KEY_USAGE_HISTORY_INVESTIGATION_20261218.md) | `szhy` Key 只读查询、生产保留边界、升级备份取证、首尾记录与实际消费核对；用量和去重归档的区别见 §5.2。 |
 | [COMPOSITE_GROUPS.md](COMPOSITE_GROUPS.md) | 组合分组与路由规则；实现入口 `composite_route_resolver.go`，当前账号归属分支见 §4.3。 |
 | [OpenAI 契约兼容性方案](SUB2API_OPENAI_CONTRACT_COMPATIBILITY_TECHNICAL_PLAN.md) | v3.1 / 2026-10-02，基于 `b735bd4b47bff5a9f2382e672632f8bc7dd70795` 加未提交实施：约束策略、原值转换、两条 Anthropic 桥及文本 stop 接线/有限收尾；§1.5 区分本地通过与剩余上游检查门。C1 多轮缓存按用户确认解决；不支持并拒绝不计原成功用例通过。 |
 | [cached_tokens 缺失修复方案](SUB2API_CACHED_TOKENS_PRESENCE_REMEDIATION.md) | Responses → Chat usage 的 `cached_tokens` presence 保留；明确显式零、非零和真正缺失的区别、计费不变量、回归测试与重建部署后的 CC002 复测要求。 |
@@ -277,6 +278,8 @@ Chat 转 Responses 时，长度截断以 `response.incomplete` 结束。协议�
 v0.2.19 为 OpenAI/Composite 分组增加 `image_count_billing`（默认关闭），专用图片端点开启后按实际上游返回张数计费。Gemini 显式缓存资源由 `gemini_cached_content_repo.go` 和 `gemini_cached_content.go` 维护，绑定原用户、Key、分组与账号；创建/延长按存储时间计费，mutation lease 保护并发变更。
 
 渠道的 `expose_response_model` 开关默认关闭，开启后用户用量 API 可显示最终响应模型。展示字段由 `handler/usage_handler.go` 根据渠道配置决定，计费沿用原有模型归属。
+
+**历史用量查询**：管理用量明细与 `total_actual_cost` 统计以现存 `usage_logs` 为准。定时清理使用 `dashboard_aggregation.retention.usage_logs_days`（默认 90 天；运行时 `request_retention_days` 可覆盖）；`usage_billing_dedup` 及其归档用于幂等核对，不保存逐笔费用。排查超出保留窗口的用量，须另找保留明细的备份，并按互不重叠的时间区间汇总。实例取证与查询口径见 [Key 用量历史调查（2026-12-18）](SUB2API_KEY_USAGE_HISTORY_INVESTIGATION_20261218.md)。
 
 ### 5.3 缓存与数据库演进
 
@@ -1301,5 +1304,12 @@ make check-architecture-index
 - `deploy/docker-compose.dev.yml`、`deploy/docker-compose.local.yml`、`deploy/docker-compose.standalone.yml`、`deploy/docker-compose.yml` 将变量传入应用容器并沿用后端默认值。
 - `deploy/tests/docker-compose-gateway-env-test.sh` 检查两项变量在四套 Compose 中的映射和默认值。
 - 验证：Compose 网关环境、安全和运行资源检查通过。
+
+### 2026-12-18 · OPS-KEY-USAGE-HISTORY · 记录 Key 用量历史调查
+
+- 原因与结果：解释管理 API 为何只返回保留窗口内的明细，区分逐笔用量清理、计费去重归档和升级备份。记录名称含 `szhy` 的 Key 查询及 Key `27` 的首笔请求、生产和备份分段消费；该 Key 合计 29,011 条、实际消费 `$1,834.38408416`。
+- 变更文件：`docs/SUB2API_KEY_USAGE_HISTORY_INVESTIGATION_20261218.md`、`docs/ARCHITECTURE_AND_MODIFICATION_GUIDE.md`；`.gitignore` 单独放行该调查文档，确保它可纳入版本管理，不扩大其他文档的放行范围。不改动运行时源码、部署配置、数据或接口契约。
+- 关联：§1.1、§5.2、[Key 用量历史调查](SUB2API_KEY_USAGE_HISTORY_INVESTIGATION_20261218.md)。
+- 验证与限制：调查以管理 API、只读生产查询、网关日志及升级转储交叉核对；未恢复备份、未证实更早快照，也未取得逐批清理审计记录。工作区和临时暂存区的架构索引检查、文档相对链接与差异空白检查通过；未运行后端或前端测试。
 
 <!-- architecture-change-index:end -->
