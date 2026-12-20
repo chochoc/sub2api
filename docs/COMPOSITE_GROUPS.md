@@ -18,6 +18,11 @@ Composite groups can route to these concrete account platforms:
 - Zhipu GLM
 - DeepSeek
 - MiniMax
+- OpenCode Go
+- TypeSafe
+- Command Code
+- Cline
+- Ollama Cloud
 
 The selected concrete platform is used for account selection, user platform
 quota checks, post-usage billing, ops error platform attribution, channel
@@ -47,10 +52,16 @@ Each route belongs to one composite group and contains:
 - `enabled`: disabled routes are ignored by runtime resolution but remain
   visible to admins.
 
-Resolution order is explicit route first, then built-in detection. When more
-than one explicit route matches, exact matches beat prefix matches,
+Resolution tries explicit routes, then account model ownership, then built-in
+detection. When more than one explicit route matches, exact matches beat prefix matches,
 endpoint-specific routes beat `any`, longer prefixes beat shorter prefixes,
 then lower `priority`, then lower route id.
+
+When multiple eligible platforms claim the same public model, compatible
+gateway paths can schedule within that candidate pool. The resolver does not
+select a platform by name in that case. Account mappings or explicit routes
+are required for Ollama Cloud; its shared model names are not assigned to it
+by the prefix detector.
 
 For JSON-body endpoints, the gateway rewrites the request `model` field to the
 route's `upstream_model` before dispatch. For Gemini native paths such as
@@ -84,8 +95,9 @@ Composite routing detects common public model IDs and provider-prefixed IDs:
 - `deepseek-*` routes to DeepSeek.
 - `minimax-*`, `abab*`, and `minimax/*` route to MiniMax.
 
-Unknown or ambiguous model names fail closed with a client error instead of
-guessing a provider.
+The prefix detector does not assign a platform to an unknown model. A route or
+an account claim can resolve it; ambiguous claims that lack a valid candidate
+pool do not count as a resolved route.
 
 ## Admin Workflows
 
@@ -141,6 +153,6 @@ provider platforms that the routes target.
 
 This PR intentionally does not implement:
 
-- AUTO smart-routing among multiple providers for the same abstract task.
+- Inferring a set of interchangeable models from the text of a request.
 - Direct API-key binding to several existing groups without a composite group.
 - Protocol-agnostic provider decoupling or a LiteLLM-style adapter rewrite.

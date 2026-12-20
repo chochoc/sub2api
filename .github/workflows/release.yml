@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: false
+      allow_version_mismatch:
+        description: 'Re-release an older tag whose committed VERSION predates the tag (builds with the tag version)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: release-${{ github.repository }}
@@ -64,10 +69,14 @@ jobs:
         id: plan
         env:
           REQUESTED_REF: ${{ inputs.tag || github.ref_name }}
+          ALLOW_VERSION_MISMATCH: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_version_mismatch == true }}
         run: |
           args=(--ref "$REQUESTED_REF")
           if [[ "$SIMPLE_RELEASE" == true ]]; then args+=(--simple); fi
           if [[ "$DRY_RUN" == true ]]; then args+=(--dry-run); fi
+          # The tagged commit must already carry the release VERSION. Only an explicit
+          # manual re-release of an older tag may bypass this.
+          if [[ "$ALLOW_VERSION_MISMATCH" == true ]]; then args+=(--allow-version-mismatch); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" plan "${args[@]}"
       - uses: actions/upload-artifact@v7
         with:
@@ -137,7 +146,7 @@ jobs:
           check-latest: false
           cache: false
       - name: Verify Go version
-        run: go version | grep -q 'go1.27.4'
+        run: go version | grep -q 'go1.27.5'
       - name: Restore target-specific Go cache
         id: go-cache
         uses: actions/cache/restore@v6
@@ -374,61 +383,3 @@ jobs:
                 parse_mode: "Markdown",
                 disable_web_page_preview: true
               }')"
-
-  sync-version-file:
-    needs: [prepare, release]
-    if: ${{ needs.release.result == 'success' && needs.prepare.outputs.dry_run != 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-    steps:
-      - name: Checkout default branch
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.repository.default_branch }}
-
-      - name: Sync VERSION file to released tag
-        run: |
-          VERSION="$RELEASE_VERSION"
-
-          CURRENT_VERSION=$(tr -d '\r\n' < backend/cmd/server/VERSION || true)
-          if [ "$CURRENT_VERSION" = "$VERSION" ]; then
-            echo "VERSION file already matches $VERSION"
-            exit 0
-          fi
-
-          echo "$VERSION" > backend/cmd/server/VERSION
-
-          # Version sync is a code change too: keep its architecture index in
-          # the same commit and run the gate even for this automated path.
-          python3 - <<'PY'
-          from datetime import date
-          import os
-          from pathlib import Path
-
-          guide = Path("docs/ARCHITECTURE_AND_MODIFICATION_GUIDE.md")
-          marker = "<!-- architecture-change-index:end -->"
-          text = guide.read_text(encoding="utf-8")
-          if text.count(marker) != 1:
-              raise SystemExit("Architecture change-index marker is missing or duplicated")
-          version = os.environ["RELEASE_VERSION"]
-          actual = Path("backend/cmd/server/VERSION").read_text().strip()
-          if actual != version:
-              raise SystemExit("VERSION does not match the released version")
-          entry = (
-              f"### {date.today().isoformat()} · RELEASE · 同步版本 {version}\n\n"
-              f"- 文件：`backend/cmd/server/VERSION`；同步已发布版本 {version}，"
-              "供 §3.1 / §9.1 的默认版本读取使用。\n"
-              "- 验证：VERSION 与 RELEASE_VERSION 一致；提交前执行架构索引门禁。\n\n"
-          )
-          guide.write_text(text.replace(marker, entry + marker), encoding="utf-8")
-          PY
-          python3 tools/check_architecture_index.py
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add backend/cmd/server/VERSION docs/ARCHITECTURE_AND_MODIFICATION_GUIDE.md
-          git commit -m "chore: sync VERSION to ${VERSION}"
-          git push origin HEAD:${{ github.event.repository.default_branch }}

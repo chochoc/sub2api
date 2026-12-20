@@ -576,6 +576,8 @@ v0.4.0-custom.1
 
 创建发布 tag：
 
+先在同一 PR 提交 `backend/cmd/server/VERSION`（不含前缀 `v`）与架构指南 §11 的索引，并等评审、CI 和验收通过；发布工作流在构建前校验标签与提交中的版本一致，不再于发布后回写 `main`。
+
 ```bash
 git checkout main
 git pull --ff-only origin main

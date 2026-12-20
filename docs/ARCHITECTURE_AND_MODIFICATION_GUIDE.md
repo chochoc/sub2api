@@ -27,6 +27,7 @@
 | [DEVELOPMENT_RULES.md](DEVELOPMENT_RULES.md) | 强制开发规范、分层、不变量、验证门禁、索引维护与评审阻断项。 |
 | [受限管理员密钥](admin-api-keys.md)、[GPT-5.5 订阅退役](OPENAI_GPT55_RETIREMENT.md) | v0.2.19 管理密钥权限/资源边界及订阅模型退役后的路由兼容说明。 |
 | [v0.2.26 官方稳定版同步](UPSTREAM_SYNC_20261208.md) | 固定标签提交、Fork 兼容边界、部署配置、验证和回滚记录。 |
+| [v0.2.30 官方稳定版同步](UPSTREAM_SYNC_20261220.md) | 固定标签、冲突处理、非流式断连计费、配置、迁移与验证。 |
 | [2026-11-01 官方 main 同步记录](UPSTREAM_SYNC_20261101.md) | v0.2.19 后 16 个官方提交的固定基线、MCP OAuth、非流式修复、迁移/配置、冲突与实际验证。 |
 | [v0.2.19 本地同步记录](UPSTREAM_SYNC_20261031.md) | 固定官方发布 commit 的合并范围、冲突决策、迁移/配置变化和实际验证结果。 |
 | [定制开发与上游同步手册](SUB2API_CUSTOMIZATION_AND_UPSTREAM_SYNC_GUIDE.md) | 本 Fork 的开发、上游合并和发布流程；当前分支/远端以 Git 实际状态为准。 |
@@ -63,7 +64,7 @@
 
 Sub2API 将平台生成的 API Key 请求分发到上游账户，负责鉴权、分组准入、调度、协议转换、并发、计量与计费，同时提供用户控制台、管理控制台和后台任务。
 
-- 后端使用单个 Go 模块，`backend/go.mod` 当前声明 Go **1.27.4**。HTTP 由 Gin 提供，依赖通过 Wire 装配，持久化使用 Ent、原生 SQL 和 PostgreSQL。Redis 承担缓存、计数、锁和任务队列。
+- 后端使用单个 Go 模块，`backend/go.mod` 当前声明 Go **1.27.5**。HTTP 由 Gin 提供，依赖通过 Wire 装配，持久化使用 Ent、原生 SQL 和 PostgreSQL。Redis 承担缓存、计数、锁和任务队列。
 - 前端：`frontend/package.json` 中的 Vue 3、TypeScript、Vue Router、Pinia、Vite、Tailwind CSS 3、vue-i18n；包管理器 pnpm。CI 当前使用 Node 24、pnpm 9。
 - 发布：Go 服务可通过 `embed` build tag 嵌入前端；普通后端构建与嵌入构建是不同产物。多实例正确性依赖共享数据库/Redis以及一致的必要密钥，不能仅靠进程内缓存。
 
@@ -134,6 +135,8 @@ flowchart LR
 
 `run_mode=simple` 与“后台模式”是不同机制。前者改变计费/配额行为，并有可选的 Key 时间窗口计量；后者通过 `middleware/backend_mode_guard.go` 和前端路由控制用户界面/API 的可用性。不能把 simple 理解为取消认证。
 
+`simple_mode.group_isolation` 默认关闭；显式启用后，简易模式的已绑定 Key 按组调度，未绑定 Key 仅使用未分组账号。应在启用前核对分组与账号配置。
+
 `gateway.antigravity_gemini_omit_include_thoughts` 默认关闭。开启后，Antigravity Gemini 兼容流由上游决定是否返回思考摘要。`OPENCODE_USER_AGENT_VERSION` 可在启动时覆盖 OpenCode 出站 User-Agent 版本，空值或格式无效时回退内置版本。
 
 ### 3.3 路由与认证速查
@@ -186,6 +189,8 @@ flowchart TD
 
 Handler 不只是参数转发：这里维护请求快照、平台归属、并发释放、失败账户集合、流是否已经输出以及用量提交。服务返回“错误 + 部分 usage”时也可能需要计费，不能仅在 `err == nil` 时记录。
 
+Anthropic 网关的非流式 Messages、Chat Completions 和 Responses 由 `handler/gateway_nonstream_drain.go` 与 `service/nonstream_client_disconnect.go` 管理断连后的计费等待；并发槽位随 handler 收尾释放。`gateway.non_stream_client_disconnect_timeout` 默认 1800 秒，允许 30–3600 秒或 `0`（断连即取消）；响应头超时仍然有效。此配置不是 Fork 对文本 `stop` 的独立收尾超时。
+
 2026-10-02 复核：`handler/openai_chat_completions.go` 在计费资格检查之后调用 `gateway_inflight_reservation.go::reserveInflightBalance`，通过 handler defer 与 usage worker 的引用交接维护余额在途预留。新校验的早退、失败及取消路径不能漏释放，也不能在异步扣费更新前释放全部引用。预留是估算并发支出，不代表已扣费或实际输出 token 上限；开关、订阅与故障降级仍以该 helper 和 BillingCacheService 为准。
 
 ### 4.2 协议入口和平台实现
@@ -198,17 +203,18 @@ Handler 不只是参数转发：这里维护请求快照、平台归属、并发
 | `/v1beta/models/*modelAction` | `handler/gemini_v1beta_handler.go`，Gemini 原生转发与 Antigravity 分支；Gemini 的模型在 URL 中而非始终在 JSON 中。 |
 | `/v1/models`、`/v1/models/:model` | `Gateway.Models`；列表带 `client_version` 时会分发到 Codex manifest，单模型查询不走该分支。 |
 | `/v1/embeddings`、图片、视频、语音、搜索 | `routes/gateway.go` 为每类接口选择 OpenAI/Grok/其他受支持分支；同属 OpenAI 兼容平台不等于支持全部端点。 |
+| `POST /v1/files`、`DELETE /v1/files/:file_id` | OpenAI OAuth `video_read` 桥接的 MP4 暂存接口；与通用文件 API、Seedance 及其他异步任务无关，见 §6.1。 |
 | `/api/v3/contents/generations/tasks` 等 | `handler/seedance.go`；独立的 Ark 原生任务契约，见 §6。 |
 
 `gateway.go` 还注册无版本前缀别名、Codex 专用路径和强制 Antigravity 路径。增加或改动一条路径，必须同步检查别名、原始模型准入、Ops 归一化和审计覆盖，不能只改 `/v1`。
 
-平台标识见 `backend/internal/domain/constants.go`：Anthropic、OpenAI、Gemini、Antigravity、Grok、Kimi、Zhipu、DeepSeek、MiniMax、OpenCode Go，以及组合层 `composite`。平台标识、账号凭据类型、客户端协议是三个不同维度。实际分支还受账户端点能力、Base URL、模型映射和功能开关控制。
+平台标识见 `backend/internal/domain/constants.go`，包括 Ollama Cloud（`ollama_cloud`）、TypeSafe（`typesafe`）及组合层 `composite`。平台标识、账号凭据类型、客户端协议是三个不同维度。实际分支还受账户端点能力、Base URL、模型映射和功能开关控制。
 
 ### 4.3 分组、模型和调度
 
 - **API Key → Group**：`ent/schema/api_key.go` 的可空 `group_id`；Group 决定访问/定价/订阅等边界。**Account ↔ Group** 经 `account_group.go` 关联；账号承载上游凭据、平台、代理、权重/优先级和可调度状态。
 - **Channel**：`service/channel*.go`、`repository/channel_repo*.go` 管理渠道模型映射/价格等，不应把 Channel 与 Account 当作同一实体。
-- **Composite**：`service/composite_route_resolver.go::Resolve` 顺序是显式路由 → 已装配的账号模型归属解析 → 内置 `DetectModelPlatform`。`gateway_service.go` 注入归属 resolver；归属歧义拒绝，归属查询失败时仅可识别模型允许检测兜底。显式规则按 exact、具体 endpoint、最长 prefix、较小 priority、较小 ID 决胜。
+- **Composite**：`service/composite_route_resolver.go::Resolve` 顺序是显式路由 → 已装配的账号模型归属解析 → 内置 `DetectModelPlatform`。多平台同时声明时，若能形成候选集合，由兼容请求的调度器从该集合选择，而不是在 resolver 猜测单平台；无候选集合的歧义不标记为已解析。归属查询失败时仅可识别模型允许检测兜底。显式规则按 exact、具体 endpoint、最长 prefix、较小 priority、较小 ID 决胜。
 - **模型准入**：`middleware/group_model_allowlist.go` 在 API Key 鉴权之后、Composite 改写之前读取客户端原始模型；调整映射不得绕过白名单。
 - **调度**：`service/gateway_scheduling.go`、`openai_gateway_scheduling.go`、`openai_account_scheduler.go`，结合 `scheduler_snapshot_service.go`、`scheduler_outbox.go` 和 repository 缓存实现。需同时考虑平台/分组、模型、账户状态、粘性会话、负载、限流、利润约束与失败集合。
 - **并发**：`handler/gateway_helper.go`、`service/concurrency_service.go`、`repository/concurrency_cache.go`。用户槽位、账户槽位和等待是不同层；所有失败/取消路径都要释放。
@@ -287,6 +293,8 @@ Redis 入口 `repository/redis.go`，具体用途分散在 `billing_cache.go`、
 
 数据库升级由 `repository/ent.go` 调用 `migrations_runner.go`，嵌入来源 `backend/migrations/`。普通迁移事务执行，`*_notx.sql` 用于并发索引，SHA256 记录防止历史迁移被静默修改。不能依靠修改 Ent schema 自动升级旧库；必须新增前向 SQL、生成 Ent、补 repository/DTO/UI 并验证空库和旧库。
 
+v0.2.30 新增 `243_ollama_cloud_channel_monitor_provider.sql`，扩展渠道监控及模板的 provider CHECK；无数据写入，不重建平台配额或组合路由的旧 CHECK。迁移文件按完整文件名识别，不按数字前缀判断是否已应用。
+
 ## 6. 专项业务与后台任务
 
 ### 6.1 三类异步媒体不能混用
@@ -298,6 +306,8 @@ Redis 入口 `repository/redis.go`，具体用途分散在 `billing_cache.go`、
 | Seedance 视频 | `handler/seedance.go`、`service/seedance.go` | Ark 原生 `content[]`；显式启用端点能力的 OpenAI API Key 账号；任务绑定原用户/Key/分组/账号，Redis 保存模型快照。创建不扣 token、成功查询才按 completion tokens 结算；当前没有后台轮询结算。 |
 
 Grok 视频/语音另在 `openai_gateway_grok*.go` 相关链路，不能套用 Seedance 的 token 计价或批量图片冻结款流程。异步任务改动至少核对所有权、重复执行、超时、取消、部分成功、存储清理与计费恢复。
+
+Codex `video_read` 是直连 OpenAI OAuth 非流式 Responses 工具桥，见 `service/codex_video_read_bridge.go`。MP4 暂存只在进程内，不写磁盘或 Redis；配置优先级为账号 → 渠道 → 全局，默认关闭。须验证审核、内存与并发配额、逐轮结算及按 `Authorization` 的多实例会话亲和后再启用。
 
 ### 6.2 支付、订阅和外部充值
 
@@ -466,7 +476,7 @@ Vite 默认开发端口 `3000`、代理目标 `http://localhost:8080`，可由 `
 
 - `backend-ci.yml`：架构索引检查、部署脚本测试、Go unit/integration/lint、前端关键测试、发布辅助测试。架构索引 job 使用完整 Git 历史；PR 比较 merge-base 到 PR head，push 比较事件 before 到 head，新分支按默认分支共同祖先选择基线。
 - `security-scan.yml`：govulncheck、pnpm audit 与例外检查；gosec 在后端 lint 配置中。
-- `release.yml`：发行构建及版本同步。自动更新 `backend/cmd/server/VERSION` 时也更新 §11 并执行索引检查，不豁免机器人或生成文件。
+- `release.yml`：发行矩阵在构建前校验标签与目标提交中的 `backend/cmd/server/VERSION` 一致。先以正常 PR 提交版本和 §11 索引，再为已验证的提交打标签；发布流程不回写默认分支。历史旧标签只能在手动重发时显式指定兼容例外。
 
 检查实现为 `tools/check_architecture_index.py`：代码/配置/资源/脚本/锁文件/CI/生成文件/测试发生变化时，要求本指南的索引区有**本次新增行**逐文件记录。重命名须覆盖旧、新路径，删除须保留被删路径的记录；只有正文里早已出现文件名不能通过。纯说明 `.md` 文件通常不触发代码门禁，但 `docs/legal/` 是运行资源，不豁免。新增说明文档仍须按规范维护 §1 的语义索引。
 
@@ -1311,5 +1321,732 @@ make check-architecture-index
 - 变更文件：`docs/SUB2API_KEY_USAGE_HISTORY_INVESTIGATION_20261218.md`、`docs/ARCHITECTURE_AND_MODIFICATION_GUIDE.md`；`.gitignore` 单独放行该调查文档，确保它可纳入版本管理，不扩大其他文档的放行范围。不改动运行时源码、部署配置、数据或接口契约。
 - 关联：§1.1、§5.2、[Key 用量历史调查](SUB2API_KEY_USAGE_HISTORY_INVESTIGATION_20261218.md)。
 - 验证与限制：调查以管理 API、只读生产查询、网关日志及升级转储交叉核对；未恢复备份、未证实更早快照，也未取得逐批清理审计记录。工作区和临时暂存区的架构索引检查、文档相对链接与差异空白检查通过；未运行后端或前端测试。
+
+### 2026-12-20 · UPSTREAM-SYNC-V0.2.30 · 同步官方稳定版并保留 Fork 定制
+
+- 原因与行为：同步 v0.2.26 至 v0.2.30 的协议、非流式断连计费、Composite 多平台调度、工具桥接、运维和依赖更新。保留 Fork Chat 契约，Compose 维持桥接默认关闭，并暴露断连续跑超时；发布先提交版本再打标签。
+- 关联：§2、§3.2、§4、§5.3、§6.1、§9.3 与 [同步验证及回滚记录](UPSTREAM_SYNC_20261220.md)。
+- 验证与限制：后端单测、前端全量测试、普通及嵌入构建通过；隔离数据库验证 305 → 306 条迁移、空库引导、重启及有限条件下旧应用回切。Docker 集成、生产脱敏副本、发布镜像与真实渠道验收尚未完成。
+- 变更文件（相对仓库根；同步记录另见上方链接）：
+  - `.github/release-tools/README.md`
+  - `.github/release-tools/release_matrix.py`
+  - `.github/release-tools/test_release_matrix.py`
+  - `.github/workflows/backend-ci.yml`
+  - `.github/workflows/cla.yml`
+  - `.github/workflows/release.yml`
+  - `.github/workflows/security-scan.yml`
+  - `.gitignore`
+  - `DEV_GUIDE.md`
+  - `Dockerfile`
+  - `README.md`
+  - `README_CN.md`
+  - `README_JA.md`
+  - `assets/partners/logos/NiuProxy.jpg`
+  - `assets/partners/logos/cctk.jpg`
+  - `assets/partners/logos/modelflare.png`
+  - `backend/Dockerfile`
+  - `backend/cmd/server/VERSION`
+  - `backend/cmd/server/wire_gen.go`
+  - `backend/ent/channelmonitor/channelmonitor.go`
+  - `backend/ent/channelmonitorrequesttemplate/channelmonitorrequesttemplate.go`
+  - `backend/ent/migrate/schema.go`
+  - `backend/ent/schema/channel_monitor.go`
+  - `backend/ent/schema/channel_monitor_request_template.go`
+  - `backend/go.mod`
+  - `backend/go.sum`
+  - `backend/internal/config/config.go`
+  - `backend/internal/config/config_test.go`
+  - `backend/internal/config/nonstream_client_disconnect_config_test.go`
+  - `backend/internal/domain/codex_models_manifest_config.go`
+  - `backend/internal/domain/constants.go`
+  - `backend/internal/domain/platforms.go`
+  - `backend/internal/domain/platforms_test.go`
+  - `backend/internal/handler/admin/account_codex_import.go`
+  - `backend/internal/handler/admin/account_handler.go`
+  - `backend/internal/handler/admin/account_handler_service_tier_billing_test.go`
+  - `backend/internal/handler/admin/admin_service_stub_test.go`
+  - `backend/internal/handler/admin/channel_handler.go`
+  - `backend/internal/handler/admin/channel_handler_test.go`
+  - `backend/internal/handler/admin/channel_monitor_handler.go`
+  - `backend/internal/handler/admin/channel_monitor_template_handler.go`
+  - `backend/internal/handler/admin/content_moderation_accounts_handler_test.go`
+  - `backend/internal/handler/admin/content_moderation_handler.go`
+  - `backend/internal/handler/admin/group_handler_platform_test.go`
+  - `backend/internal/handler/admin/openai_oauth_handler.go`
+  - `backend/internal/handler/admin/setting_handler_runtime.go`
+  - `backend/internal/handler/admin/setting_handler_websearch_emulation_test.go`
+  - `backend/internal/handler/batch_image_handler.go`
+  - `backend/internal/handler/composite_generic_pool_messages_test.go`
+  - `backend/internal/handler/composite_generic_pool_text_endpoints_test.go`
+  - `backend/internal/handler/composite_platform.go`
+  - `backend/internal/handler/composite_platform_pool_test.go`
+  - `backend/internal/handler/composite_platform_test.go`
+  - `backend/internal/handler/composite_pool_attempt_policy.go`
+  - `backend/internal/handler/composite_pool_attempt_policy_test.go`
+  - `backend/internal/handler/composite_pool_audit_r6_test.go`
+  - `backend/internal/handler/composite_pool_audit_r7_test.go`
+  - `backend/internal/handler/composite_pool_delegated_cyber_test.go`
+  - `backend/internal/handler/composite_pool_gemini_credentials_test.go`
+  - `backend/internal/handler/composite_pool_reasoning_policy_generic_test.go`
+  - `backend/internal/handler/composite_pr7114_regression_test.go`
+  - `backend/internal/handler/content_moderation_account_gate.go`
+  - `backend/internal/handler/content_moderation_account_gate_test.go`
+  - `backend/internal/handler/content_moderation_helper.go`
+  - `backend/internal/handler/dto/account_mapper_ollama_cloud_usage_test.go`
+  - `backend/internal/handler/dto/group_mapper_codex_manifest_test.go`
+  - `backend/internal/handler/dto/mappers.go`
+  - `backend/internal/handler/endpoint.go`
+  - `backend/internal/handler/endpoint_test.go`
+  - `backend/internal/handler/endpoint_upstream_record_test.go`
+  - `backend/internal/handler/failover_loop.go`
+  - `backend/internal/handler/failover_loop_test.go`
+  - `backend/internal/handler/gateway_bound_cache_billing_test.go`
+  - `backend/internal/handler/gateway_compat_effort_policy_test.go`
+  - `backend/internal/handler/gateway_count_tokens_vertex_service_account_test.go`
+  - `backend/internal/handler/gateway_handler.go`
+  - `backend/internal/handler/gateway_handler_chat_completions.go`
+  - `backend/internal/handler/gateway_handler_gemini_responses_test.go`
+  - `backend/internal/handler/gateway_handler_ollama_cloud_models_test.go`
+  - `backend/internal/handler/gateway_handler_responses.go`
+  - `backend/internal/handler/gateway_helper.go`
+  - `backend/internal/handler/gateway_helper_hotpath_test.go`
+  - `backend/internal/handler/gateway_helper_user_slot_wait_test.go`
+  - `backend/internal/handler/gateway_inflight_reservation.go`
+  - `backend/internal/handler/gateway_models_test.go`
+  - `backend/internal/handler/gateway_nonstream_drain.go`
+  - `backend/internal/handler/gateway_nonstream_drain_messages_test.go`
+  - `backend/internal/handler/gateway_nonstream_drain_test.go`
+  - `backend/internal/handler/gateway_systemone.go`
+  - `backend/internal/handler/gateway_web_search.go`
+  - `backend/internal/handler/gemini_cached_contents_handler.go`
+  - `backend/internal/handler/gemini_mixed_models_test.go`
+  - `backend/internal/handler/gemini_v1beta_handler.go`
+  - `backend/internal/handler/grok_audio.go`
+  - `backend/internal/handler/grok_media.go`
+  - `backend/internal/handler/no_account_error.go`
+  - `backend/internal/handler/no_account_error_test.go`
+  - `backend/internal/handler/openai_alpha_search.go`
+  - `backend/internal/handler/openai_alpha_search_test.go`
+  - `backend/internal/handler/openai_automation_bootstrap_test.go`
+  - `backend/internal/handler/openai_capacity_shed_retry_after_test.go`
+  - `backend/internal/handler/openai_chat_completions.go`
+  - `backend/internal/handler/openai_codex_call_output_gate_test.go`
+  - `backend/internal/handler/openai_codex_models_fallback_test.go`
+  - `backend/internal/handler/openai_codex_models_handler.go`
+  - `backend/internal/handler/openai_codex_models_handler_test.go`
+  - `backend/internal/handler/openai_embeddings.go`
+  - `backend/internal/handler/openai_gateway_count_tokens.go`
+  - `backend/internal/handler/openai_gateway_credential_failover_test.go`
+  - `backend/internal/handler/openai_gateway_handler.go`
+  - `backend/internal/handler/openai_gateway_handler_test.go`
+  - `backend/internal/handler/openai_gateway_ws_user_slot_wait_test.go`
+  - `backend/internal/handler/openai_gpt63_policy_test.go`
+  - `backend/internal/handler/openai_images.go`
+  - `backend/internal/handler/openai_images_balance_test.go`
+  - `backend/internal/handler/openai_live.go`
+  - `backend/internal/handler/openai_page_context.go`
+  - `backend/internal/handler/openai_page_context_test.go`
+  - `backend/internal/handler/openai_responses_ingress_fields_test.go`
+  - `backend/internal/handler/openai_video_files.go`
+  - `backend/internal/handler/openai_ws_current_turn_replay_failover_test.go`
+  - `backend/internal/handler/openai_ws_previous_response_fail_loud_test.go`
+  - `backend/internal/handler/openai_ws_previous_response_sticky_weighted_test.go`
+  - `backend/internal/handler/ops_capture_writer_nil_test.go`
+  - `backend/internal/handler/ops_error_logger.go`
+  - `backend/internal/handler/security_audit_errors.go`
+  - `backend/internal/handler/security_audit_helper.go`
+  - `backend/internal/handler/wire.go`
+  - `backend/internal/middleware/rate_limiter_integration_test.go`
+  - `backend/internal/model/error_passthrough_rule.go`
+  - `backend/internal/model/error_passthrough_rule_test.go`
+  - `backend/internal/pkg/antigravity/finish_reason_test.go`
+  - `backend/internal/pkg/antigravity/gemini_types.go`
+  - `backend/internal/pkg/antigravity/request_transformer.go`
+  - `backend/internal/pkg/antigravity/response_transformer.go`
+  - `backend/internal/pkg/antigravity/schema_cleaner.go`
+  - `backend/internal/pkg/antigravity/schema_cleaner_test.go`
+  - `backend/internal/pkg/antigravity/signature_part_test.go`
+  - `backend/internal/pkg/antigravity/stream_transformer.go`
+  - `backend/internal/pkg/antigravity/system_notice_test.go`
+  - `backend/internal/pkg/antigravity/text_signature_drop_test.go`
+  - `backend/internal/pkg/antigravity/thinking_signature_prefix_test.go`
+  - `backend/internal/pkg/apicompat/anthropic_cache_control_test.go`
+  - `backend/internal/pkg/apicompat/anthropic_to_responses.go`
+  - `backend/internal/pkg/apicompat/anthropic_to_responses_response.go`
+  - `backend/internal/pkg/apicompat/anthropic_to_responses_stream_test.go`
+  - `backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge.go`
+  - `backend/internal/pkg/apicompat/chatcompletions_anthropic_bridge_test.go`
+  - `backend/internal/pkg/apicompat/chatcompletions_responses_bridge.go`
+  - `backend/internal/pkg/apicompat/chatcompletions_responses_bridge_test.go`
+  - `backend/internal/pkg/apicompat/chatcompletions_to_responses.go`
+  - `backend/internal/pkg/apicompat/responses_stream_event_wire.go`
+  - `backend/internal/pkg/apicompat/responses_to_anthropic_request.go`
+  - `backend/internal/pkg/apicompat/responses_to_anthropic_thinking_budget_test.go`
+  - `backend/internal/pkg/apicompat/responses_to_chatcompletions.go`
+  - `backend/internal/pkg/apicompat/types.go`
+  - `backend/internal/pkg/ctxkey/ctxkey.go`
+  - `backend/internal/pkg/openai/codex_gpt63_astra.json`
+  - `backend/internal/pkg/openai/constants.go`
+  - `backend/internal/pkg/openai/constants_test.go`
+  - `backend/internal/pkg/openai/instructions_test.go`
+  - `backend/internal/pkg/openaivideo/errors.go`
+  - `backend/internal/pkg/openaivideo/errors_test.go`
+  - `backend/internal/pkg/openaivideo/files.go`
+  - `backend/internal/pkg/openaivideo/files_test.go`
+  - `backend/internal/pkg/openaivideo/remote.go`
+  - `backend/internal/pkg/openaivideo/remote_test.go`
+  - `backend/internal/pkg/openaivideo/turn.go`
+  - `backend/internal/pkg/openaivideo/turn_test.go`
+  - `backend/internal/pkg/typesafe/client.go`
+  - `backend/internal/pkg/websearch/manager.go`
+  - `backend/internal/pkg/websearch/manager_testsearch_test.go`
+  - `backend/internal/pkg/websearch/tavily.go`
+  - `backend/internal/pkg/websearch/tavily_test.go`
+  - `backend/internal/repository/account_repo.go`
+  - `backend/internal/repository/account_repo_ollama_cloud_usage.go`
+  - `backend/internal/repository/account_repo_ollama_cloud_usage_integration_test.go`
+  - `backend/internal/repository/account_repo_ollama_cloud_usage_test.go`
+  - `backend/internal/repository/account_repo_upstream_billing_probe_update_test.go`
+  - `backend/internal/repository/content_moderation_accounts.go`
+  - `backend/internal/repository/content_moderation_accounts_unit_test.go`
+  - `backend/internal/repository/custom_admin_key_review_test.go`
+  - `backend/internal/repository/gateway_cache.go`
+  - `backend/internal/repository/gateway_cache_gemini_responses_test.go`
+  - `backend/internal/repository/http_upstream.go`
+  - `backend/internal/repository/http_upstream_gzip_request.go`
+  - `backend/internal/repository/http_upstream_gzip_request_test.go`
+  - `backend/internal/repository/proxy_repo.go`
+  - `backend/internal/repository/proxy_repo_integration_test.go`
+  - `backend/internal/repository/proxy_repo_search_test.go`
+  - `backend/internal/repository/proxy_repo_upstream_billing_probe_test.go`
+  - `backend/internal/repository/scheduler_cache.go`
+  - `backend/internal/repository/scheduler_cache_ollama_cloud_test.go`
+  - `backend/internal/repository/scheduler_cache_snapshot_memo_unit_test.go`
+  - `backend/internal/repository/scheduler_cache_test.go`
+  - `backend/internal/repository/scheduler_cache_unit_test.go`
+  - `backend/internal/repository/scheduler_cache_write_unit_test.go`
+  - `backend/internal/repository/scheduler_snapshot_membership_integration_test.go`
+  - `backend/internal/repository/user_repo.go`
+  - `backend/internal/repository/user_repo_last_used_unit_test.go`
+  - `backend/internal/repository/user_repo_sort_integration_test.go`
+  - `backend/internal/securityaudit/coordinator.go`
+  - `backend/internal/securityaudit/coordinator_legacy.go`
+  - `backend/internal/securityaudit/prompt_inline_data.go`
+  - `backend/internal/securityaudit/prompt_inline_data_test.go`
+  - `backend/internal/securityaudit/prompt_snapshot.go`
+  - `backend/internal/securityaudit/prompt_types.go`
+  - `backend/internal/server/api_contract_test.go`
+  - `backend/internal/server/middleware/api_key_auth.go`
+  - `backend/internal/server/middleware/group_model_allowlist.go`
+  - `backend/internal/server/middleware/request_field_conflict.go`
+  - `backend/internal/server/routes/admin.go`
+  - `backend/internal/server/routes/composite_platform_test.go`
+  - `backend/internal/server/routes/custom_admin_key_group_models_test.go`
+  - `backend/internal/server/routes/gateway.go`
+  - `backend/internal/server/routes/gateway_composite_cross_platform_dispatch_test.go`
+  - `backend/internal/server/routes/gateway_composite_pool_attempt_policy_test.go`
+  - `backend/internal/server/routes/gateway_composite_pool_continuation_test.go`
+  - `backend/internal/server/routes/gateway_composite_pool_policy_test.go`
+  - `backend/internal/server/routes/gateway_composite_pool_test.go`
+  - `backend/internal/server/routes/gateway_models_pinned_test.go`
+  - `backend/internal/server/routes/gateway_ollama_cloud_family_routing_test.go`
+  - `backend/internal/server/routes/gateway_video_read_test.go`
+  - `backend/internal/server/routes/prompt_audit_route_coverage_test.go`
+  - `backend/internal/service/account.go`
+  - `backend/internal/service/account_codex_fingerprint_seed_lifecycle_test.go`
+  - `backend/internal/service/account_ollama_cloud_mode_test.go`
+  - `backend/internal/service/account_ollama_cloud_pricing_gate.go`
+  - `backend/internal/service/account_ollama_cloud_pricing_gate_test.go`
+  - `backend/internal/service/account_ollama_cloud_whitelist_test.go`
+  - `backend/internal/service/account_scheduling_threshold_eval.go`
+  - `backend/internal/service/account_scheduling_threshold_eval_test.go`
+  - `backend/internal/service/account_service.go`
+  - `backend/internal/service/account_service_tier_billing_test.go`
+  - `backend/internal/service/account_stats_pricing.go`
+  - `backend/internal/service/account_test_service.go`
+  - `backend/internal/service/account_test_service_anthropic_standard_test.go`
+  - `backend/internal/service/account_test_service_cn_adaptive.go`
+  - `backend/internal/service/account_test_service_ollama_cloud_test.go`
+  - `backend/internal/service/account_test_service_openai_test.go`
+  - `backend/internal/service/account_usage_antigravity_auth_test.go`
+  - `backend/internal/service/account_usage_antigravity_force_test.go`
+  - `backend/internal/service/account_usage_service.go`
+  - `backend/internal/service/adaptive_api_protocol_test.go`
+  - `backend/internal/service/admin_account.go`
+  - `backend/internal/service/admin_group.go`
+  - `backend/internal/service/admin_service.go`
+  - `backend/internal/service/admin_service_create_user_test.go`
+  - `backend/internal/service/anthropic_apikey_auth.go`
+  - `backend/internal/service/anthropic_apikey_auth_ollama_test.go`
+  - `backend/internal/service/anthropic_models_list.go`
+  - `backend/internal/service/antigravity_bare429_scope.go`
+  - `backend/internal/service/antigravity_gateway_claude.go`
+  - `backend/internal/service/antigravity_gateway_compat.go`
+  - `backend/internal/service/antigravity_gateway_compat_test.go`
+  - `backend/internal/service/antigravity_gateway_gemini.go`
+  - `backend/internal/service/antigravity_gateway_retry.go`
+  - `backend/internal/service/antigravity_gateway_service.go`
+  - `backend/internal/service/antigravity_gateway_streaming.go`
+  - `backend/internal/service/antigravity_gemini_thinking_variant.go`
+  - `backend/internal/service/antigravity_gemini_thinking_variant_test.go`
+  - `backend/internal/service/antigravity_oauth_service.go`
+  - `backend/internal/service/antigravity_quota_fetcher.go`
+  - `backend/internal/service/antigravity_retry_reset_test.go`
+  - `backend/internal/service/api_key_service.go`
+  - `backend/internal/service/api_key_service_custom_key_test.go`
+  - `backend/internal/service/balance_notify_dedup_test.go`
+  - `backend/internal/service/balance_notify_service.go`
+  - `backend/internal/service/balance_notify_transition_test.go`
+  - `backend/internal/service/batch_image_public.go`
+  - `backend/internal/service/batch_image_public_test.go`
+  - `backend/internal/service/billing_cache_service.go`
+  - `backend/internal/service/billing_inflight_reservation.go`
+  - `backend/internal/service/billing_service.go`
+  - `backend/internal/service/channel_monitor_checker.go`
+  - `backend/internal/service/channel_monitor_checker_body_test.go`
+  - `backend/internal/service/channel_monitor_const.go`
+  - `backend/internal/service/channel_monitor_ollama_cloud_test.go`
+  - `backend/internal/service/channel_monitor_quota_fetcher.go`
+  - `backend/internal/service/channel_monitor_template_types.go`
+  - `backend/internal/service/channel_monitor_validate.go`
+  - `backend/internal/service/channel_service.go`
+  - `backend/internal/service/channel_service_test.go`
+  - `backend/internal/service/chat_completions_cache_control.go`
+  - `backend/internal/service/chat_completions_cache_control_test.go`
+  - `backend/internal/service/chat_completions_metadata.go`
+  - `backend/internal/service/chat_completions_metadata_test.go`
+  - `backend/internal/service/cline.go`
+  - `backend/internal/service/cn_provider_quota_service.go`
+  - `backend/internal/service/cn_provider_zhipu_team_test.go`
+  - `backend/internal/service/cn_providers_test.go`
+  - `backend/internal/service/codex_video_read_bridge.go`
+  - `backend/internal/service/codex_video_read_bridge_test.go`
+  - `backend/internal/service/composite_account_claims.go`
+  - `backend/internal/service/composite_account_claims_test.go`
+  - `backend/internal/service/composite_antigravity_mixed_claim_test.go`
+  - `backend/internal/service/composite_claim_tier_test.go`
+  - `backend/internal/service/composite_generic_pool.go`
+  - `backend/internal/service/composite_generic_pool_scheduling_test.go`
+  - `backend/internal/service/composite_model_route.go`
+  - `backend/internal/service/composite_ollama_ownership_test.go`
+  - `backend/internal/service/composite_ownership_cache_test.go`
+  - `backend/internal/service/composite_platform.go`
+  - `backend/internal/service/composite_platform_test.go`
+  - `backend/internal/service/composite_pool_attempt_policy_test.go`
+  - `backend/internal/service/composite_pool_audit_r5_test.go`
+  - `backend/internal/service/composite_pool_audit_r6_test.go`
+  - `backend/internal/service/composite_pool_audit_r7_test.go`
+  - `backend/internal/service/composite_pool_contract_test.go`
+  - `backend/internal/service/composite_pool_openai_chain_test.go`
+  - `backend/internal/service/composite_pool_policy.go`
+  - `backend/internal/service/composite_pr7114_regression_test.go`
+  - `backend/internal/service/composite_route_resolver.go`
+  - `backend/internal/service/content_moderation.go`
+  - `backend/internal/service/content_moderation_accounts.go`
+  - `backend/internal/service/content_moderation_accounts_test.go`
+  - `backend/internal/service/content_moderation_cyber_test.go`
+  - `backend/internal/service/content_moderation_engines.go`
+  - `backend/internal/service/content_moderation_fastpath.go`
+  - `backend/internal/service/content_moderation_image_safety.go`
+  - `backend/internal/service/content_moderation_image_safety_test.go`
+  - `backend/internal/service/content_moderation_input.go`
+  - `backend/internal/service/content_moderation_queue_contract_test.go`
+  - `backend/internal/service/content_moderation_queue_lazy_test.go`
+  - `backend/internal/service/content_moderation_reminder_test.go`
+  - `backend/internal/service/content_moderation_runtime_cache_test.go`
+  - `backend/internal/service/content_moderation_test.go`
+  - `backend/internal/service/content_moderation_typesafe.go`
+  - `backend/internal/service/crs_sync_service.go`
+  - `backend/internal/service/crs_sync_service_tier_billing_test.go`
+  - `backend/internal/service/cyber_policy_allowlist_test.go`
+  - `backend/internal/service/domain_constants.go`
+  - `backend/internal/service/gateway_anthropic_base_url_test.go`
+  - `backend/internal/service/gateway_anthropic_passthrough.go`
+  - `backend/internal/service/gateway_anthropic_upstream_target_url_test.go`
+  - `backend/internal/service/gateway_cache_compatibility_boundary_test.go`
+  - `backend/internal/service/gateway_cache_ttl_order_test.go`
+  - `backend/internal/service/gateway_claude_oauth_body.go`
+  - `backend/internal/service/gateway_compaction_cache_ttl_test.go`
+  - `backend/internal/service/gateway_compat_error_policy_test.go`
+  - `backend/internal/service/gateway_count_tokens.go`
+  - `backend/internal/service/gateway_count_tokens_vertex_service_account_test.go`
+  - `backend/internal/service/gateway_forward.go`
+  - `backend/internal/service/gateway_forward_as_chat_completions.go`
+  - `backend/internal/service/gateway_forward_as_responses.go`
+  - `backend/internal/service/gateway_gemini_anthropic_chain_guard_test.go`
+  - `backend/internal/service/gateway_hotpath_optimization_test.go`
+  - `backend/internal/service/gateway_model_availability.go`
+  - `backend/internal/service/gateway_model_availability_test.go`
+  - `backend/internal/service/gateway_ollama_cloud_pricing_preflight_test.go`
+  - `backend/internal/service/gateway_profit_control_v2_test.go`
+  - `backend/internal/service/gateway_record_usage_test.go`
+  - `backend/internal/service/gateway_request.go`
+  - `backend/internal/service/gateway_request_json_equivalence_test.go`
+  - `backend/internal/service/gateway_request_pricing.go`
+  - `backend/internal/service/gateway_request_test.go`
+  - `backend/internal/service/gateway_scheduling.go`
+  - `backend/internal/service/gateway_scheduling_slot_release_test.go`
+  - `backend/internal/service/gateway_service.go`
+  - `backend/internal/service/gateway_service_selection_failure_stats_test.go`
+  - `backend/internal/service/gateway_systemone_test.go`
+  - `backend/internal/service/gateway_upstream_record_test.go`
+  - `backend/internal/service/gateway_upstream_request.go`
+  - `backend/internal/service/gateway_usage_billing.go`
+  - `backend/internal/service/gateway_usage_billing_simple_mode_test.go`
+  - `backend/internal/service/gemini_5md_fixes_test.go`
+  - `backend/internal/service/gemini_carbon_pricing_test.go`
+  - `backend/internal/service/gemini_chat_completions_compat_service.go`
+  - `backend/internal/service/gemini_compat_response_format.go`
+  - `backend/internal/service/gemini_compat_thinking.go`
+  - `backend/internal/service/gemini_error_policy_test.go`
+  - `backend/internal/service/gemini_grounding.go`
+  - `backend/internal/service/gemini_messages_compat_service.go`
+  - `backend/internal/service/gemini_messages_compat_service_test.go`
+  - `backend/internal/service/gemini_messages_history_test.go`
+  - `backend/internal/service/gemini_messages_tool_schema_test.go`
+  - `backend/internal/service/gemini_messages_vertex_finish_test.go`
+  - `backend/internal/service/gemini_messages_vertex_render_test.go`
+  - `backend/internal/service/gemini_messages_vertex_signature_test.go`
+  - `backend/internal/service/gemini_messages_vertex_text_signature_test.go`
+  - `backend/internal/service/gemini_models_endpoints.go`
+  - `backend/internal/service/gemini_models_endpoints_test.go`
+  - `backend/internal/service/gemini_responses_compat_service.go`
+  - `backend/internal/service/gemini_responses_state.go`
+  - `backend/internal/service/grok_context_length_exceeded_test.go`
+  - `backend/internal/service/grok_upstream_errors.go`
+  - `backend/internal/service/grok_upstream_errors_test.go`
+  - `backend/internal/service/group_codex_models_manifest.go`
+  - `backend/internal/service/hot_path_zero_copy_test.go`
+  - `backend/internal/service/image_generation_intent.go`
+  - `backend/internal/service/model_availability_diagnosis_cache.go`
+  - `backend/internal/service/model_availability_diagnosis_cache_test.go`
+  - `backend/internal/service/model_pricing_resolver.go`
+  - `backend/internal/service/model_rate_limit.go`
+  - `backend/internal/service/nonstream_client_disconnect.go`
+  - `backend/internal/service/nonstream_client_disconnect_test.go`
+  - `backend/internal/service/ollama_cloud_dynamic_catalog_pricing_test.go`
+  - `backend/internal/service/ollama_cloud_messages_max_tokens.go`
+  - `backend/internal/service/ollama_cloud_messages_max_tokens_test.go`
+  - `backend/internal/service/ollama_cloud_models.go`
+  - `backend/internal/service/ollama_cloud_models_test.go`
+  - `backend/internal/service/ollama_cloud_platform_routing_test.go`
+  - `backend/internal/service/ollama_cloud_pricing_test.go`
+  - `backend/internal/service/ollama_cloud_scheduling_test.go`
+  - `backend/internal/service/ollama_cloud_usage.go`
+  - `backend/internal/service/ollama_cloud_usage_test.go`
+  - `backend/internal/service/openai_account_scheduler.go`
+  - `backend/internal/service/openai_account_scheduler_test.go`
+  - `backend/internal/service/openai_account_scheduler_unit.go`
+  - `backend/internal/service/openai_alpha_search.go`
+  - `backend/internal/service/openai_alpha_search_test.go`
+  - `backend/internal/service/openai_apikey_responses_probe.go`
+  - `backend/internal/service/openai_apikey_responses_probe_test.go`
+  - `backend/internal/service/openai_bulk_account_settings.go`
+  - `backend/internal/service/openai_call_output_probe.go`
+  - `backend/internal/service/openai_canonical_seed_json.go`
+  - `backend/internal/service/openai_canonical_seed_json_test.go`
+  - `backend/internal/service/openai_capacity_shed_model_rule_test.go`
+  - `backend/internal/service/openai_capacity_shed_test.go`
+  - `backend/internal/service/openai_codex_model_metadata.go`
+  - `backend/internal/service/openai_codex_models_etag.go`
+  - `backend/internal/service/openai_codex_models_etag_test.go`
+  - `backend/internal/service/openai_codex_models_etag_ws_test.go`
+  - `backend/internal/service/openai_codex_models_fallback.go`
+  - `backend/internal/service/openai_codex_models_fallback_test.go`
+  - `backend/internal/service/openai_codex_models_keep_auto_modes_test.go`
+  - `backend/internal/service/openai_codex_models_pinned.go`
+  - `backend/internal/service/openai_codex_models_service.go`
+  - `backend/internal/service/openai_codex_models_service_test.go`
+  - `backend/internal/service/openai_codex_request_compression.go`
+  - `backend/internal/service/openai_codex_request_compression_test.go`
+  - `backend/internal/service/openai_codex_transform.go`
+  - `backend/internal/service/openai_codex_transform_test.go`
+  - `backend/internal/service/openai_codex_version_floor_test.go`
+  - `backend/internal/service/openai_codex_version_sync_service_test.go`
+  - `backend/internal/service/openai_compact_body_signal.go`
+  - `backend/internal/service/openai_compact_fallback.go`
+  - `backend/internal/service/openai_compact_fallback_platform_test.go`
+  - `backend/internal/service/openai_compact_fallback_test.go`
+  - `backend/internal/service/openai_compat_model.go`
+  - `backend/internal/service/openai_compat_model_test.go`
+  - `backend/internal/service/openai_compat_prompt_cache_key.go`
+  - `backend/internal/service/openai_composite_pool_prev_binding_test.go`
+  - `backend/internal/service/openai_composite_pool_scheduling_test.go`
+  - `backend/internal/service/openai_composite_pool_sticky_nil_test.go`
+  - `backend/internal/service/openai_content_session_seed.go`
+  - `backend/internal/service/openai_embeddings.go`
+  - `backend/internal/service/openai_gateway_cc_pipeline.go`
+  - `backend/internal/service/openai_gateway_cc_pipeline_idle_timeout_test.go`
+  - `backend/internal/service/openai_gateway_chat_completions.go`
+  - `backend/internal/service/openai_gateway_chat_completions_anthropic_native.go`
+  - `backend/internal/service/openai_gateway_chat_completions_raw.go`
+  - `backend/internal/service/openai_gateway_chat_completions_raw_test.go`
+  - `backend/internal/service/openai_gateway_chat_completions_test.go`
+  - `backend/internal/service/openai_gateway_chat_session_id.go`
+  - `backend/internal/service/openai_gateway_chat_session_id_test.go`
+  - `backend/internal/service/openai_gateway_conversation_guard_test.go`
+  - `backend/internal/service/openai_gateway_count_tokens.go`
+  - `backend/internal/service/openai_gateway_deepseek_input_image_test.go`
+  - `backend/internal/service/openai_gateway_failed_event_sanitize_test.go`
+  - `backend/internal/service/openai_gateway_forward.go`
+  - `backend/internal/service/openai_gateway_grok_test.go`
+  - `backend/internal/service/openai_gateway_messages.go`
+  - `backend/internal/service/openai_gateway_messages_anthropic_native.go`
+  - `backend/internal/service/openai_gateway_messages_chat_fallback.go`
+  - `backend/internal/service/openai_gateway_messages_chat_fallback_ollama_test.go`
+  - `backend/internal/service/openai_gateway_messages_pre_content_test.go`
+  - `backend/internal/service/openai_gateway_minimax_m4_test.go`
+  - `backend/internal/service/openai_gateway_model_availability.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_billing_gate_test.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_cc_reasoning_test.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_max_tokens.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_max_tokens_test.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_pricing_preflight.go`
+  - `backend/internal/service/openai_gateway_ollama_cloud_pricing_preflight_test.go`
+  - `backend/internal/service/openai_gateway_passthrough.go`
+  - `backend/internal/service/openai_gateway_record_usage_test.go`
+  - `backend/internal/service/openai_gateway_request_body.go`
+  - `backend/internal/service/openai_gateway_response_handling.go`
+  - `backend/internal/service/openai_gateway_responses_chat_fallback.go`
+  - `backend/internal/service/openai_gateway_responses_chat_fallback_ollama_test.go`
+  - `backend/internal/service/openai_gateway_responses_chat_fallback_test.go`
+  - `backend/internal/service/openai_gateway_responses_empty_completed_test.go`
+  - `backend/internal/service/openai_gateway_scan_dedup_test.go`
+  - `backend/internal/service/openai_gateway_scheduling.go`
+  - `backend/internal/service/openai_gateway_service.go`
+  - `backend/internal/service/openai_gateway_service_test.go`
+  - `backend/internal/service/openai_gateway_stateless_field_error_test.go`
+  - `backend/internal/service/openai_gateway_upstream_errors.go`
+  - `backend/internal/service/openai_gateway_usage.go`
+  - `backend/internal/service/openai_gpt56_max_test.go`
+  - `backend/internal/service/openai_gpt63_test.go`
+  - `backend/internal/service/openai_image_size_routing.go`
+  - `backend/internal/service/openai_image_size_routing_test.go`
+  - `backend/internal/service/openai_images.go`
+  - `backend/internal/service/openai_images26_test.go`
+  - `backend/internal/service/openai_images_direct.go`
+  - `backend/internal/service/openai_images_responses.go`
+  - `backend/internal/service/openai_legacy_scheduler_decision_test.go`
+  - `backend/internal/service/openai_live.go`
+  - `backend/internal/service/openai_model_alias.go`
+  - `backend/internal/service/openai_model_mapping.go`
+  - `backend/internal/service/openai_models_list.go`
+  - `backend/internal/service/openai_models_list_test.go`
+  - `backend/internal/service/openai_non_streaming_sse_header_test.go`
+  - `backend/internal/service/openai_oauth_passthrough_test.go`
+  - `backend/internal/service/openai_opencode_session.go`
+  - `backend/internal/service/openai_plugin_transport.go`
+  - `backend/internal/service/openai_proxy_stream_circuit.go`
+  - `backend/internal/service/openai_proxy_stream_circuit_test.go`
+  - `backend/internal/service/openai_quota_auto_reset.go`
+  - `backend/internal/service/openai_quota_auto_reset_config.go`
+  - `backend/internal/service/openai_quota_auto_reset_test.go`
+  - `backend/internal/service/openai_quota_manual_reset.go`
+  - `backend/internal/service/openai_quota_manual_reset_test.go`
+  - `backend/internal/service/openai_quota_service.go`
+  - `backend/internal/service/openai_quota_spark_window_test.go`
+  - `backend/internal/service/openai_reasoning_effort_candidates_test.go`
+  - `backend/internal/service/openai_reasoning_effort_policy.go`
+  - `backend/internal/service/openai_reasoning_effort_policy_test.go`
+  - `backend/internal/service/openai_responses_created_at_test.go`
+  - `backend/internal/service/openai_responses_ingress_compat.go`
+  - `backend/internal/service/openai_responses_input_compat.go`
+  - `backend/internal/service/openai_responses_instructions_echo.go`
+  - `backend/internal/service/openai_responses_item_id.go`
+  - `backend/internal/service/openai_responses_namespace.go`
+  - `backend/internal/service/openai_responses_namespace_benchmark_test.go`
+  - `backend/internal/service/openai_responses_namespace_forward_test.go`
+  - `backend/internal/service/openai_responses_namespace_test.go`
+  - `backend/internal/service/openai_responses_rejected_field_retry.go`
+  - `backend/internal/service/openai_responses_rejected_field_retry_test.go`
+  - `backend/internal/service/openai_routing_hint.go`
+  - `backend/internal/service/openai_silent_refusal.go`
+  - `backend/internal/service/openai_stream_failed_temp_unsched_rule_test.go`
+  - `backend/internal/service/openai_stream_reader_panic_test.go`
+  - `backend/internal/service/openai_tool_continuation.go`
+  - `backend/internal/service/openai_tool_continuation_test.go`
+  - `backend/internal/service/openai_upstream_client_error.go`
+  - `backend/internal/service/openai_upstream_connection_reset.go`
+  - `backend/internal/service/openai_upstream_connection_reset_retry_test.go`
+  - `backend/internal/service/openai_upstream_transport_error.go`
+  - `backend/internal/service/openai_upstream_transport_error_handle_test.go`
+  - `backend/internal/service/openai_ws_additional_tools_ids_test.go`
+  - `backend/internal/service/openai_ws_failed_event_safety_review_test.go`
+  - `backend/internal/service/openai_ws_forwarder.go`
+  - `backend/internal/service/openai_ws_forwarder_ingress.go`
+  - `backend/internal/service/openai_ws_forwarder_ingress_session_test.go`
+  - `backend/internal/service/openai_ws_forwarder_ingress_test.go`
+  - `backend/internal/service/openai_ws_forwarder_payload.go`
+  - `backend/internal/service/openai_ws_forwarder_support.go`
+  - `backend/internal/service/openai_ws_forwarder_v2.go`
+  - `backend/internal/service/openai_ws_http_bridge.go`
+  - `backend/internal/service/openai_ws_http_bridge_history.go`
+  - `backend/internal/service/openai_ws_http_bridge_history_test.go`
+  - `backend/internal/service/openai_ws_http_bridge_p2_test.go`
+  - `backend/internal/service/openai_ws_http_bridge_resume_test.go`
+  - `backend/internal/service/openai_ws_http_bridge_test.go`
+  - `backend/internal/service/openai_ws_message_limit.go`
+  - `backend/internal/service/openai_ws_message_limit_test.go`
+  - `backend/internal/service/openai_ws_pool.go`
+  - `backend/internal/service/openai_ws_previous_response_fail_loud_test.go`
+  - `backend/internal/service/openai_ws_string_input.go`
+  - `backend/internal/service/openai_ws_string_input_test.go`
+  - `backend/internal/service/openai_ws_v2_passthrough_adapter.go`
+  - `backend/internal/service/openai_ws_v2_passthrough_adapter_effort_test.go`
+  - `backend/internal/service/openai_ws_v2_passthrough_lifecycle_test.go`
+  - `backend/internal/service/opencode_go.go`
+  - `backend/internal/service/ops_upstream_context.go`
+  - `backend/internal/service/payment_fulfillment.go`
+  - `backend/internal/service/payment_fulfillment_test.go`
+  - `backend/internal/service/payment_order_lifecycle.go`
+  - `backend/internal/service/payment_order_lifecycle_test.go`
+  - `backend/internal/service/payment_service.go`
+  - `backend/internal/service/platform_catalog.go`
+  - `backend/internal/service/platform_catalog_test.go`
+  - `backend/internal/service/platform_list_test.go`
+  - `backend/internal/service/pricing_service.go`
+  - `backend/internal/service/pricing_service_test.go`
+  - `backend/internal/service/provider_profile.go`
+  - `backend/internal/service/ratelimit_cn_frequency_429_test.go`
+  - `backend/internal/service/ratelimit_cn_providers.go`
+  - `backend/internal/service/ratelimit_cn_quota_reset_429_test.go`
+  - `backend/internal/service/ratelimit_cn_zhipu_quota_reset.go`
+  - `backend/internal/service/ratelimit_service.go`
+  - `backend/internal/service/ratelimit_service_403_html_test.go`
+  - `backend/internal/service/ratelimit_service_model_not_found_test.go`
+  - `backend/internal/service/ratelimit_service_scheduling_threshold_test.go`
+  - `backend/internal/service/retry_after.go`
+  - `backend/internal/service/retry_after_test.go`
+  - `backend/internal/service/scheduler_snapshot_bulk_event_test.go`
+  - `backend/internal/service/scheduler_snapshot_hydration_test.go`
+  - `backend/internal/service/scheduler_snapshot_service.go`
+  - `backend/internal/service/service_tier_billing.go`
+  - `backend/internal/service/service_tier_billing_test.go`
+  - `backend/internal/service/setting_gateway_runtime.go`
+  - `backend/internal/service/setting_service_platform_threshold_test.go`
+  - `backend/internal/service/simple_mode_group_isolation_test.go`
+  - `backend/internal/service/upstream_billing_probe.go`
+  - `backend/internal/service/upstream_billing_probe_test.go`
+  - `backend/internal/service/upstream_models.go`
+  - `backend/internal/service/upstream_models_test.go`
+  - `backend/internal/service/upstream_response_model.go`
+  - `backend/internal/service/upstream_response_model_test.go`
+  - `backend/internal/service/usage_pricing_context_test.go`
+  - `backend/migrations/243_ollama_cloud_channel_monitor_provider.sql`
+  - `backend/migrations/ollama_cloud_platform_migration_test.go`
+  - `backend/resources/model-pricing/model_prices_and_context_window.json`
+  - `deploy/.env.example`
+  - `deploy/Dockerfile`
+  - `deploy/EDGE_SECURITY.md`
+  - `deploy/config.example.yaml`
+  - `deploy/docker-compose.dev.yml`
+  - `deploy/docker-compose.local.yml`
+  - `deploy/docker-compose.standalone.yml`
+  - `deploy/docker-compose.yml`
+  - `docs/COMPOSITE_GROUPS.md`
+  - `docs/DEVELOPMENT_RULES.md`
+  - `docs/SUB2API_CUSTOMIZATION_AND_UPSTREAM_SYNC_GUIDE.md`
+  - `frontend/index.html`
+  - `frontend/package.json`
+  - `frontend/pnpm-lock.yaml`
+  - `frontend/public/manifest.webmanifest`
+  - `frontend/src/api/__tests__/codex.spec.ts`
+  - `frontend/src/api/__tests__/settings.authSourceDefaults.spec.ts`
+  - `frontend/src/api/admin/channelMonitor.ts`
+  - `frontend/src/api/admin/riskControl.ts`
+  - `frontend/src/api/admin/settings.ts`
+  - `frontend/src/api/codex.ts`
+  - `frontend/src/components/account/AccountUsageCell.vue`
+  - `frontend/src/components/account/BulkEditAccountModal.vue`
+  - `frontend/src/components/account/CreateAccountModal.vue`
+  - `frontend/src/components/account/EditAccountModal.vue`
+  - `frontend/src/components/account/OllamaCloudUsageCell.vue`
+  - `frontend/src/components/account/OllamaCloudUsageSettings.vue`
+  - `frontend/src/components/account/__tests__/AccountUsageCell.spec.ts`
+  - `frontend/src/components/account/__tests__/BulkEditAccountModal.spec.ts`
+  - `frontend/src/components/account/__tests__/CreateAccountModal.spec.ts`
+  - `frontend/src/components/account/__tests__/EditAccountModal.schedulingThreshold.spec.ts`
+  - `frontend/src/components/account/__tests__/EditAccountModal.spec.ts`
+  - `frontend/src/components/account/__tests__/OllamaCloudUsageCell.spec.ts`
+  - `frontend/src/components/account/__tests__/credentialsBuilder.cnAdaptive.spec.ts`
+  - `frontend/src/components/account/__tests__/credentialsBuilder.platformCatalog.spec.ts`
+  - `frontend/src/components/account/__tests__/openaiServiceTierBilling.spec.ts`
+  - `frontend/src/components/account/credentialsBuilder.ts`
+  - `frontend/src/components/account/openaiServiceTierBilling.ts`
+  - `frontend/src/components/admin/RiskControlExcludedAccountsSelector.vue`
+  - `frontend/src/components/admin/__tests__/RiskControlExcludedAccountsSelector.spec.ts`
+  - `frontend/src/components/admin/group/CodexManifestAccountsField.vue`
+  - `frontend/src/components/admin/group/__tests__/CodexManifestAccountsField.spec.ts`
+  - `frontend/src/components/admin/monitor/MonitorFiltersBar.vue`
+  - `frontend/src/components/admin/monitor/MonitorFormDialog.vue`
+  - `frontend/src/components/admin/monitor/MonitorTemplateManagerDialog.vue`
+  - `frontend/src/components/admin/usage/UsageCleanupDialog.vue`
+  - `frontend/src/components/admin/usage/UsageFilters.vue`
+  - `frontend/src/components/admin/usage/UsageTable.vue`
+  - `frontend/src/components/admin/usage/__tests__/UsageCleanupDialog.spec.ts`
+  - `frontend/src/components/admin/usage/__tests__/UsageCleanupPreview.spec.ts`
+  - `frontend/src/components/admin/usage/__tests__/UsageTable.spec.ts`
+  - `frontend/src/components/admin/user/UserPlatformQuotaModal.vue`
+  - `frontend/src/components/admin/user/__tests__/UserPlatformQuotaModal.spec.ts`
+  - `frontend/src/components/common/DataTable.vue`
+  - `frontend/src/components/common/PlatformIcon.vue`
+  - `frontend/src/components/common/ProxySelector.vue`
+  - `frontend/src/components/common/__tests__/ProxySelector.testing.spec.ts`
+  - `frontend/src/components/keys/UseKeyModal.vue`
+  - `frontend/src/components/keys/__tests__/UseKeyModal.spec.ts`
+  - `frontend/src/components/user/PlatformUsageBreakdown.vue`
+  - `frontend/src/components/user/UserAttributesConfigModal.vue`
+  - `frontend/src/components/user/__tests__/PlatformUsageBreakdown.spec.ts`
+  - `frontend/src/components/user/monitor/MonitorCard.vue`
+  - `frontend/src/components/user/monitor/ProviderIcon.vue`
+  - `frontend/src/composables/__tests__/useModelWhitelist.spec.ts`
+  - `frontend/src/composables/useChannelMonitorFormat.ts`
+  - `frontend/src/composables/useModelWhitelist.ts`
+  - `frontend/src/constants/__tests__/platforms.spec.ts`
+  - `frontend/src/constants/channelMonitor.ts`
+  - `frontend/src/constants/platformCatalog.builtin.json`
+  - `frontend/src/constants/platformCatalog.ts`
+  - `frontend/src/i18n/locales/en/admin/accounts.ts`
+  - `frontend/src/i18n/locales/en/admin/channels.ts`
+  - `frontend/src/i18n/locales/en/admin/overview.ts`
+  - `frontend/src/i18n/locales/en/admin/resources.ts`
+  - `frontend/src/i18n/locales/en/dashboard.ts`
+  - `frontend/src/i18n/locales/en/misc.ts`
+  - `frontend/src/i18n/locales/zh/admin/accounts.ts`
+  - `frontend/src/i18n/locales/zh/admin/channels.ts`
+  - `frontend/src/i18n/locales/zh/admin/overview.ts`
+  - `frontend/src/i18n/locales/zh/admin/resources.ts`
+  - `frontend/src/i18n/locales/zh/dashboard.ts`
+  - `frontend/src/i18n/locales/zh/misc.ts`
+  - `frontend/src/router/__tests__/payment-result-title.spec.ts`
+  - `frontend/src/router/index.ts`
+  - `frontend/src/types/index.ts`
+  - `frontend/src/utils/__tests__/ccswitchImport.spec.ts`
+  - `frontend/src/utils/ccswitchImport.ts`
+  - `frontend/src/utils/keyGroupProviders.ts`
+  - `frontend/src/utils/platformColors.ts`
+  - `frontend/src/views/KeyUsageView.vue`
+  - `frontend/src/views/__tests__/KeyUsageView.spec.ts`
+  - `frontend/src/views/admin/ChannelsView.vue`
+  - `frontend/src/views/admin/GroupsView.vue`
+  - `frontend/src/views/admin/ProxiesView.vue`
+  - `frontend/src/views/admin/RiskControlView.vue`
+  - `frontend/src/views/admin/UsageView.vue`
+  - `frontend/src/views/admin/UsersView.vue`
+  - `frontend/src/views/admin/__tests__/ChannelMonitorView.grok.spec.ts`
+  - `frontend/src/views/admin/__tests__/ChannelsView.videoReadBridge.spec.ts`
+  - `frontend/src/views/admin/__tests__/GroupsView.codexManifest.spec.ts`
+  - `frontend/src/views/admin/__tests__/GroupsView.duplicate.spec.ts`
+  - `frontend/src/views/admin/__tests__/ProxiesView.filters.spec.ts`
+  - `frontend/src/views/admin/__tests__/RiskControlView.spec.ts`
+  - `frontend/src/views/admin/__tests__/SettingsView.spec.ts`
+  - `frontend/src/views/admin/__tests__/UsageView.spec.ts`
+  - `frontend/src/views/admin/__tests__/UsersView.spec.ts`
+  - `frontend/src/views/admin/__tests__/channelPlatformOptions.spec.ts`
+  - `frontend/src/views/user/KeysView.vue`
+  - `frontend/src/views/user/UsageView.vue`
+  - `frontend/src/views/user/__tests__/KeysView.spec.ts`
+  - `frontend/src/views/user/__tests__/UsageView.spec.ts`
 
 <!-- architecture-change-index:end -->
